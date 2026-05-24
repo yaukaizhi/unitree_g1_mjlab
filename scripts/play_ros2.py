@@ -13,7 +13,6 @@ UDP wire protocol (all little-endian):
 import io
 import math
 import os
-import random
 import socket
 import struct
 import sys
@@ -66,12 +65,22 @@ CAMERA_HEIGHT = 480
 CAMERA_DECIMATION = 10  # publish every 10th env step (~5 Hz at 50 Hz control)
 CAMERA_JPEG_QUALITY = 75
 
-HUMAN_MARKER_IDS = (1, 2, 3)
 HUMAN_MARKER_DIR = Path(__file__).resolve().parent.parent / "src" / "assets" / "markers"
-HUMAN_BOUNDS = (-4.0, 4.0)            # sample positions in this square
-HUMAN_KEEPOUT_ROBOT = 1.5             # min distance from robot spawn (0, 0)
-HUMAN_KEEPOUT_OBSTACLE = 0.8          # extra clearance around room obstacles
-HUMAN_MIN_SEPARATION = 1.2            # min distance between humans
+HUMAN_MESH_FILE = (
+  Path(__file__).resolve().parent.parent / "src" / "assets" / "humans" / "standing.obj"
+)
+
+# Three humans at fixed, evenly-spread positions. Each entry is
+# (badge_id_or_None, (x, y)) — `None` means no chest ArUco at all, which
+# is exactly what marks the human as UNAUTHORIZED for the security check.
+# Keep in sync with PATROL_STOPS in scripts/patrol.py and AUTHORIZED_IDS
+# in scripts/security_id_check.py.
+HUMANS: list[tuple[int | None, tuple[float, float]]] = [
+  (1,    ( 0.0,  3.5)),   # N  — authorized (wears badge #1)
+  (2,    (-3.2, -1.8)),   # SW — authorized (wears badge #2)
+  (None, ( 3.2, -1.8)),   # SE — UNAUTHORIZED (no badge)
+]
+HUMAN_BADGE_IDS = tuple(b for b, _ in HUMANS if b is not None)
 
 
 def add_room_obstacles(spec):
@@ -121,104 +130,80 @@ def add_room_obstacles(spec):
     g.rgba = [0.5, 0.35, 0.25, 1.0]
 
 
-def _sample_human_positions(seed: int, n: int) -> list[tuple[float, float]]:
-  """Rejection-sample n positions inside HUMAN_BOUNDS, avoiding room obstacles,
-  the robot spawn, and other humans. Obstacle list MUST mirror add_room_obstacles.
-  """
-  obstacles = [
-    # (x, y, radius)
-    (-3.0, -3.0, 0.71),   # pillar_large_sw (0.5√2)
-    ( 1.5,  0.0, 0.83),   # pillar_slab (0.8 long-axis)
-    (-2.0,  2.5, 0.29),   # pillar_small_nw (0.2√2)
-    ( 3.0,  4.0, 1.10),   # L-stub vertical (envelope of 2 m span)
-    ( 4.0,  3.0, 1.10),   # L-stub horizontal
-  ]
-  rng = random.Random(seed)
-  out: list[tuple[float, float]] = []
-  for _ in range(2000):
-    if len(out) >= n:
-      break
-    x = rng.uniform(*HUMAN_BOUNDS)
-    y = rng.uniform(*HUMAN_BOUNDS)
-    if math.hypot(x, y) < HUMAN_KEEPOUT_ROBOT:
-      continue
-    if any(math.hypot(x - ox, y - oy) < orad + HUMAN_KEEPOUT_OBSTACLE
-           for ox, oy, orad in obstacles):
-      continue
-    if any(math.hypot(x - px, y - py) < HUMAN_MIN_SEPARATION for px, py in out):
-      continue
-    out.append((x, y))
-  if len(out) < n:
-    raise RuntimeError(
-      f"Failed to sample {n} human positions (got {len(out)}); loosen constraints?"
-    )
-  return out
-
-
 def add_humans(spec, seed: int = 0):
-  """Inject 3 humanoid placeholders with ArUco chest plates.
+  """Inject 3 humanoid mesh placeholders at fixed positions (see HUMANS).
 
-  Each human is a vertical cylinder body + sphere head + thin square chest
-  plate carrying a unique ArUco marker. The body is yawed so the plate
-  faces the room center (0, 0) — gives the robot's camera a clear shot
-  from any approach toward origin. Marker IDs map to authorization in
-  scripts/security_id_check.py; keep both lists in sync.
+  Each human is a triangle-mesh body (Gazebo OSRF person_standing by
+  Marina Kollmitz, CC-BY 3.0 — see src/assets/humans/ATTRIBUTION.md)
+  at ~1.92 m tall. Authorized humans carry an ArUco chest plate; the
+  unauthorized one has no plate at all — the absence of a visible badge
+  is itself the unauthorized signal in scripts/security_id_check.py
+  + scripts/patrol.py. The body is yawed so the chest faces the room
+  center (0, 0). `seed` is accepted for backward compat but ignored.
   """
-  if not HUMAN_MARKER_DIR.exists():
+  del seed  # positions are fixed; argument retained for backward compat
+  if not HUMAN_MESH_FILE.exists():
     raise FileNotFoundError(
-      f"ArUco marker dir missing: {HUMAN_MARKER_DIR}. Regenerate with the "
-      f"snippet in scripts/security_id_check.py docstring."
+      f"Human mesh missing: {HUMAN_MESH_FILE}. Re-run the converter that "
+      f"pulled standing.dae from osrf/gazebo_models."
     )
+  if HUMAN_BADGE_IDS and not HUMAN_MARKER_DIR.exists():
+    raise FileNotFoundError(f"ArUco marker dir missing: {HUMAN_MARKER_DIR}.")
 
-  # ArUco texture + material assets (one per marker ID).
-  for marker_id in HUMAN_MARKER_IDS:
-    png_path = HUMAN_MARKER_DIR / f"aruco_4x4_{marker_id}.png"
+  # ArUco texture + material assets — only for humans that wear a badge.
+  for badge_id in HUMAN_BADGE_IDS:
+    png_path = HUMAN_MARKER_DIR / f"aruco_4x4_{badge_id}.png"
     if not png_path.exists():
       raise FileNotFoundError(f"Missing ArUco PNG: {png_path}")
     tex = spec.add_texture()
-    tex.name = f"aruco_tex_{marker_id}"
+    tex.name = f"aruco_tex_{badge_id}"
     tex.type = mujoco.mjtTexture.mjTEXTURE_2D
     tex.file = str(png_path)
     mat = spec.add_material()
-    mat.name = f"aruco_mat_{marker_id}"
-    mat.textures[int(mujoco.mjtTextureRole.mjTEXROLE_RGB)] = f"aruco_tex_{marker_id}"
+    mat.name = f"aruco_mat_{badge_id}"
+    mat.textures[int(mujoco.mjtTextureRole.mjTEXROLE_RGB)] = f"aruco_tex_{badge_id}"
+    # MuJoCo 3.x: 2D textures need texuniform=False + texrepeat=[1, 1]
+    # so exactly one texture copy spans the geom (verified by offscreen
+    # render). texuniform=True collapses to a constant sampled texel.
     mat.texuniform = False
+    mat.texrepeat = [1.0, 1.0]
     mat.rgba = [1.0, 1.0, 1.0, 1.0]
 
-  positions = _sample_human_positions(seed, len(HUMAN_MARKER_IDS))
-  for (x, y), marker_id in zip(positions, HUMAN_MARKER_IDS):
-    # Yaw so body's +x axis points at origin (room center).
+  # Shared mesh asset for all 3 humans.
+  mesh = spec.add_mesh()
+  mesh.name = "human_standing"
+  mesh.file = str(HUMAN_MESH_FILE)
+
+  for idx, (badge_id, (x, y)) in enumerate(HUMANS, start=1):
+    # Yaw so the body's +x axis points at origin. The mesh was exported
+    # with +x = forward, so the chest faces the spawn area.
     yaw = math.atan2(-y, -x)
     body = spec.worldbody.add_body()
-    body.name = f"human_{marker_id}"
+    body.name = f"human_{idx}"
     body.pos = [x, y, 0.0]
     body.quat = [math.cos(yaw / 2.0), 0.0, 0.0, math.sin(yaw / 2.0)]
 
-    # Torso — vertical cylinder, ~0.9 m tall.
-    torso = body.add_geom()
-    torso.name = f"human_{marker_id}_torso"
-    torso.type = mujoco.mjtGeom.mjGEOM_CYLINDER
-    torso.size = [0.16, 0.45, 0.0]  # (radius, half_length, unused)
-    torso.pos = [0.0, 0.0, 0.45]
-    torso.rgba = [0.6, 0.45, 0.4, 1.0]
+    # Body mesh — 1.92 m tall, feet at z=0. Lidar at z≈1.78 m hits the torso.
+    g = body.add_geom()
+    g.name = f"human_{idx}_body"
+    g.type = mujoco.mjtGeom.mjGEOM_MESH
+    g.meshname = "human_standing"
+    g.rgba = [0.85, 0.72, 0.60, 1.0]
 
-    # Head — sphere on top.
-    head = body.add_geom()
-    head.name = f"human_{marker_id}_head"
-    head.type = mujoco.mjtGeom.mjGEOM_SPHERE
-    head.size = [0.12, 0.0, 0.0]
-    head.pos = [0.0, 0.0, 1.05]
-    head.rgba = [0.95, 0.78, 0.62, 1.0]
+    if badge_id is None:
+      # Unauthorized human — no chest plate at all. Their lack of a
+      # visible badge is what the patrol flags as UNAUTHORIZED.
+      continue
 
-    # Chest plate carrying the ArUco marker (square face, 0.32×0.32 m).
-    # Thin in body-local x; pos.x = torso radius + small offset so it sits
-    # just in front of the cylinder.
+    # ArUco chest plate — a *plane* geom (not box) so 2D UV mapping works.
+    # Rotated +90° around y so the plane's +z normal points along body +x.
     plate = body.add_geom()
-    plate.name = f"human_{marker_id}_chest"
-    plate.type = mujoco.mjtGeom.mjGEOM_BOX
-    plate.size = [0.005, 0.16, 0.16]
-    plate.pos = [0.17, 0.0, 0.65]
-    plate.material = f"aruco_mat_{marker_id}"
+    plate.name = f"human_{idx}_chest"
+    plate.type = mujoco.mjtGeom.mjGEOM_PLANE
+    plate.size = [0.16, 0.16, 0.01]
+    plate.pos = [0.20, 0.0, 1.40]
+    plate.quat = [math.cos(math.pi / 4), 0.0, math.sin(math.pi / 4), 0.0]
+    plate.material = f"aruco_mat_{badge_id}"
 
 
 def populate_scene(spec):

@@ -85,15 +85,19 @@ class RosBridge(Node):
     self._scan_thread = threading.Thread(target=self._scan_loop, daemon=True)
     self._scan_thread.start()
 
-    # Static TF base_link -> lidar_link.
+    # Static TFs (lidar + camera) are batched into a single sendTransform()
+    # call. StaticTransformBroadcaster uses a latched/transient_local topic,
+    # so each call to sendTransform OVERWRITES the published set — separate
+    # calls clobber each other. Build them once and send together.
     self._static_tf = StaticTransformBroadcaster(self)
-    tf = TransformStamped()
-    tf.header.stamp = self.get_clock().now().to_msg()
-    tf.header.frame_id = SCAN_BASE_FRAME
-    tf.child_frame_id = SCAN_LIDAR_FRAME
-    tf.transform.translation.z = SCAN_LIDAR_Z
-    tf.transform.rotation.w = 1.0
-    self._static_tf.sendTransform(tf)
+    static_stamp = self.get_clock().now().to_msg()
+
+    lidar_tf = TransformStamped()
+    lidar_tf.header.stamp = static_stamp
+    lidar_tf.header.frame_id = SCAN_BASE_FRAME
+    lidar_tf.child_frame_id = SCAN_LIDAR_FRAME
+    lidar_tf.transform.translation.z = SCAN_LIDAR_Z
+    lidar_tf.transform.rotation.w = 1.0
 
     # UDP -> /odom + dynamic TF odom -> base_link
     self._odom_pub = self.create_publisher(Odometry, "/odom", 10)
@@ -119,14 +123,16 @@ class RosBridge(Node):
     self._camera_thread.start()
 
     # Static TF base_link -> camera_link (approximate; head-mounted forward cam).
-    tf = TransformStamped()
-    tf.header.stamp = self.get_clock().now().to_msg()
-    tf.header.frame_id = SCAN_BASE_FRAME
-    tf.child_frame_id = CAMERA_FRAME
-    tf.transform.translation.x = CAMERA_OFFSET_X
-    tf.transform.translation.z = CAMERA_OFFSET_Z
-    tf.transform.rotation.w = 1.0
-    self._static_tf.sendTransform(tf)
+    camera_tf = TransformStamped()
+    camera_tf.header.stamp = static_stamp
+    camera_tf.header.frame_id = SCAN_BASE_FRAME
+    camera_tf.child_frame_id = CAMERA_FRAME
+    camera_tf.transform.translation.x = CAMERA_OFFSET_X
+    camera_tf.transform.translation.z = CAMERA_OFFSET_Z
+    camera_tf.transform.rotation.w = 1.0
+
+    # Publish both static transforms in a single message.
+    self._static_tf.sendTransform([lidar_tf, camera_tf])
 
     self.get_logger().info(
       f"bridge up: /cmd_vel -> UDP {CMDVEL_UDP_PORT}, "

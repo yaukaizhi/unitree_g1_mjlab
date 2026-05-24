@@ -101,12 +101,23 @@ Visualization Manager:
       Name: SecurityCam (annotated)
       Enabled: true
       Topic:
-        Value: /security/image_annotated/compressed
+        Value: /security/image_annotated
         Depth: 5
         Reliability Policy: Reliable
-      Transport Hint: compressed
+      Transport Hint: raw
       Normalize Range: false
       Median window: 5
+    - Class: rviz_default_plugins/MarkerArray
+      Name: SecurityMarkers
+      Enabled: true
+      Topic:
+        Value: /security/markers
+        Depth: 5
+        Reliability Policy: Reliable
+        Durability Policy: Transient Local
+      Namespaces:
+        security_status: true
+        security_status_text: true
   Global Options:
     Background Color: 48; 48; 48
     Fixed Frame: map

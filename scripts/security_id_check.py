@@ -25,7 +25,7 @@ import cv2
 import numpy as np
 import rclpy
 from rclpy.node import Node
-from sensor_msgs.msg import CompressedImage
+from sensor_msgs.msg import CompressedImage, Image
 from std_msgs.msg import String
 
 
@@ -50,6 +50,9 @@ class SecurityIdCheckNode(Node):
     self._image_pub = self.create_publisher(
       CompressedImage, "/security/image_annotated/compressed", 10
     )
+    # Raw publisher so RViz's built-in Image display works without the
+    # ros-humble-image-transport-plugins apt package.
+    self._raw_pub = self.create_publisher(Image, "/security/image_annotated", 10)
     self._status_pub = self.create_publisher(String, "/security/status", 10)
     self.get_logger().info(
       f"security_id_check up: AUTHORIZED_IDS={sorted(AUTHORIZED_IDS)}"
@@ -88,14 +91,24 @@ class SecurityIdCheckNode(Node):
     self._publish_status(authorized, unauthorized)
 
   def _publish_annotated(self, frame_bgr: np.ndarray, header) -> None:
+    # Compressed (for downstream tools / bandwidth-sensitive consumers).
     ok, jpeg = cv2.imencode(".jpg", frame_bgr, [cv2.IMWRITE_JPEG_QUALITY, 80])
-    if not ok:
-      return
-    out = CompressedImage()
-    out.header = header  # reuse stamp + frame_id from source
-    out.format = "jpeg"
-    out.data = jpeg.tobytes()
-    self._image_pub.publish(out)
+    if ok:
+      out = CompressedImage()
+      out.header = header
+      out.format = "jpeg"
+      out.data = jpeg.tobytes()
+      self._image_pub.publish(out)
+
+    # Raw (for RViz built-in Image display).
+    raw = Image()
+    raw.header = header
+    raw.height, raw.width = frame_bgr.shape[:2]
+    raw.encoding = "bgr8"
+    raw.is_bigendian = 0
+    raw.step = frame_bgr.shape[1] * 3
+    raw.data = frame_bgr.tobytes()
+    self._raw_pub.publish(raw)
 
   def _publish_status(self, authorized: list[int], unauthorized: list[int]) -> None:
     msg = String()
